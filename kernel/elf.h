@@ -33,6 +33,30 @@ struct proghdr {
   uint64 align;
 };
 
+
+struct elfshdr {
+  uint name;
+  uint type;
+  uint64 flags;
+  uint64 addr;
+  uint64 off;
+  uint64 size;
+  uint link;
+  uint info;
+  uint64 addralign;
+  uint64 entsize;
+};
+
+struct elfrela {
+  uint64 offset;
+  uint64 info;
+  long addend;
+};
+
+#define SHT_RELA   4
+#define SHF_ALLOC  0x2
+#define R_RISCV_64 2
+#define ELF_R_TYPE(info) ((uint)(info))
 // Values for Proghdr type
 #define ELF_PROG_LOAD 1
 
@@ -40,3 +64,5 @@ struct proghdr {
 #define ELF_PROG_FLAG_EXEC  1
 #define ELF_PROG_FLAG_WRITE 2
 #define ELF_PROG_FLAG_READ  4
+
+

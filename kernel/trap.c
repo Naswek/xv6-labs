@@ -68,7 +68,7 @@ usertrap(void)
     syscall();
   } else if ((which_dev = devintr()) != 0) {
     // ok
-  } else if ((r_scause() == 15 || r_scause() == 13) &&
+  } else if ((r_scause() == 15 || r_scause() == 13) && //15 -- Store/AMO page fault, 13 -- Load page fault
              vmfault(p->pagetable, p->sz, r_stval(),
                      (r_scause() == 13) ? 1 : 0) != 0) {
     // page fault on lazily-allocated page
@@ -199,6 +199,8 @@ devintr()
       uartintr();
     } else if (irq == VIRTIO0_IRQ) {
       virtio_disk_intr();
+    } else if (irq == E1000_IRQ) {
+      e1000_intr();
     } else if (irq) {
       printk("unexpected interrupt irq=%d\n", irq);
     }

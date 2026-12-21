@@ -1,4 +1,5 @@
 #define SBRK_ERROR ((char *)-1)
+#include "../kernel/types.h"
 
 struct stat;
 
@@ -48,3 +49,5 @@ void printf(const char *, ...) __attribute__((format(printf, 1, 2)));
 // umalloc.c
 void *malloc(uint);
 void free(void *);
+
+int send(uint16, uint32, uint16, char *, uint32);

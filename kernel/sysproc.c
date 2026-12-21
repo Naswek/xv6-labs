@@ -55,11 +55,14 @@ sys_sbrk(void)
     // Lazily allocate memory for this process: increase its memory
     // size but don't allocate memory. If the processes uses the
     // memory, vmfault() will allocate it.
-    if (addr + n < addr)
+    struct proc *p = myproc();
+    if ((uint64)n > p->heap_limit - addr)
       return -1;
-    if (addr + n > TRAPFRAME)
-      return -1;
-    myproc()->sz += n;
+    
+    p->sz += n;
+    p->vm_end = p->sz > p->stack_top ? p->sz : p->stack_top;
+    if (p->image_end > p->vm_end)
+      p->vm_end = p->image_end;
   }
   return addr;
 }

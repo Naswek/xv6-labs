@@ -6,6 +6,7 @@
 #include "proc.h"
 #include "defs.h"
 #include "elf.h"
+#include "valloc.h"
 
 static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
 
@@ -35,6 +36,11 @@ kexec(char *path, char **argv)
   struct proghdr ph;
   pagetable_t pagetable = 0, oldpagetable;
   struct proc *p = myproc();
+  struct vm_allocator va;
+  uint64 stack_size = (USERSTACK + 1) * PGSIZE;
+  uint64 stack_addr;
+  uint64 heap_size = 2UL * 1024 * 1024 * 1024;
+  uint64 heap_start;
 
   begin_op();
 
@@ -45,6 +51,7 @@ kexec(char *path, char **argv)
   }
   ilock(ip);
 
+  valloc_init(&va, 0, ASLR_LIMIT);
   // Read the ELF header.
   if (readi(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf))
     goto bad;
@@ -56,6 +63,24 @@ kexec(char *path, char **argv)
   if ((pagetable = proc_pagetable(p)) == 0)
     goto bad;
 
+  if (valloc_random(&va, heap_size, PGSIZE, &heap_start) < 0)
+    goto bad;
+  uint64 heap_limit = heap_start + heap_size;
+  uint64 image_size = 0, image_base;  
+  for (i = 0, off = elf.phoff; i < elf.phnum; i++, off += sizeof(ph)) {
+    if (readi(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph)) {
+      goto bad;
+    }
+  
+    if (ph.type == ELF_PROG_LOAD && ph.vaddr + ph.memsz > image_size) {
+        image_size = ph.vaddr + ph.memsz;
+      }
+  }
+
+  image_base = 0; 
+  if (valloc_reserve(&va, image_base, image_base + PGROUNDUP(image_size)) < 0)
+      goto bad;
+  
   // Load program into memory.
   for (i = 0, off = elf.phoff; i < elf.phnum; i++, off += sizeof(ph)) {
     if (readi(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph))
@@ -69,32 +94,43 @@ kexec(char *path, char **argv)
     if (ph.vaddr % PGSIZE != 0)
       goto bad;
     uint64 sz1;
-    if ((sz1 = uvmalloc(pagetable, sz, ph.vaddr + ph.memsz,
-                        flags2perm(ph.flags))) == 0)
+    if ((sz1 = uvmalloc(pagetable, image_base + ph.vaddr,  image_base + ph.vaddr + ph.memsz, flags2perm(ph.flags))) == 0)
       goto bad;
-    sz = sz1;
-    if (loadseg(pagetable, ph.vaddr, ip, ph.off, ph.filesz) < 0)
+    if (sz1 > sz) {
+      sz = sz1;
+    }
+    if (loadseg(pagetable, ph.vaddr + image_base, ip, ph.off, ph.filesz) < 0)
       goto bad;
   }
+  
+  
   iunlockput(ip);
   end_op();
   ip = 0;
-
   p = myproc();
-  uint64 oldsz = p->sz;
+  uint64 oldsz = p->vm_end;
 
   // Allocate some pages at the next page boundary.
   // Make the first inaccessible as a stack guard.
   // Use the rest as the user stack.
+  
+  
+  if (valloc_random(&va, stack_size, PGSIZE, &stack_addr) < 0)
+    goto bad;
+
+  
+
+
   sz = PGROUNDUP(sz);
   uint64 sz1;
-  if ((sz1 = uvmalloc(pagetable, sz, sz + (USERSTACK + 1) * PGSIZE, PTE_W)) ==
+  if ((sz1 = uvmalloc(pagetable, stack_addr, stack_addr + stack_size, PTE_W)) ==
       0)
     goto bad;
-  sz = sz1;
-  uvmclear(pagetable, sz - (USERSTACK + 1) * PGSIZE);
-  sp = sz;
-  stackbase = sp - USERSTACK * PGSIZE;
+  if (sz1 > sz)
+    sz = sz1;
+  uvmclear(pagetable, stack_addr);
+  sp = stack_size + stack_addr;
+  stackbase = stack_addr + PGSIZE;
 
   // Copy argument strings into new stack, remember their
   // addresses in ustack[].
@@ -121,6 +157,14 @@ kexec(char *path, char **argv)
   // a0 and a1 contain arguments to user main(argc, argv)
   // argc is returned via the system call return
   // value, which goes in a0.
+  uint64 heap_end = uvmalloc(pagetable, heap_start, heap_start + PGSIZE, PTE_W);
+  
+  if (heap_end == 0)
+    goto bad;
+  
+  if (heap_end > sz)
+    sz = heap_end;
+  
   p->trapframe->a1 = sp;
 
   // Save program name for debugging.
@@ -132,12 +176,19 @@ kexec(char *path, char **argv)
   // Commit to the user image.
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;
-  p->sz = sz;
-  p->trapframe->epc = elf.entry; // initial program counter = ulib.c:start()
-  p->trapframe->sp = sp;         // initial stack pointer
+  
+  p->valloc = va;
+  p->heap_start = heap_start;
+  p->heap_limit = heap_limit;
+  p->stack_bottom = stackbase;
+  p->stack_top = stack_addr + stack_size;
+  p->sz = heap_end;
+  p->vm_end = sz > heap_start ? sz : heap_start;
+  p->trapframe->epc = image_base + elf.entry;
+  p->trapframe->sp = sp;
+  
   proc_freepagetable(oldpagetable, oldsz);
-
-  return argc; // this ends up in a0, the first argument to main(argc, argv)
+  return argc;
 
 bad:
   if (pagetable)

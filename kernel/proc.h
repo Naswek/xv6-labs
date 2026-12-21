@@ -1,3 +1,5 @@
+#include "valloc.h"
+
 // Saved registers for kernel context switches.
 struct context {
   uint64 ra;
@@ -101,4 +103,11 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  struct vm_allocator valloc;
+  uint64 heap_start;
+  uint64 heap_limit;
+  uint64 stack_bottom;
+  uint64 stack_top;
+  uint64 vm_end;
+  uint64 image_end;
 };

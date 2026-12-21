@@ -7,6 +7,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
+#include "stdio.h"
 
 /*
  * the kernel's page table.
@@ -16,6 +17,16 @@ pagetable_t kernel_pagetable;
 extern char etext[]; // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[]; // trampoline.S
+
+struct walkresult {
+  pte_t *pte;
+  int level;
+};
+
+static int copy_huge_to_small(pagetable_t new, uint64 va, uint64 pa, uint flags);
+
+static int uvmunmap_safe(pagetable_t pagetable, uint64 va, uint64 npages, int do_free);
+
 
 // Make a direct-map page table for the kernel.
 pagetable_t
@@ -45,6 +56,14 @@ kvmmake(void)
   // map the trampoline for trap entry/exit to
   // the highest virtual address in the kernel.
   kvmmap(kpgtbl, TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
+
+  // PCI ECAM
+  kvmmap(kpgtbl, 0x30000000L, 0x30000000L,
+         0x10000000L, PTE_R | PTE_W);
+  
+  // E1000 registers
+  kvmmap(kpgtbl, 0x40000000L, 0x40000000L,
+         0x20000L, PTE_R | PTE_W);
 
   // allocate and map a kernel stack for each process.
   proc_mapstacks(kpgtbl);
@@ -95,24 +114,33 @@ kvminithart()
 //   21..29 -- 9 bits of level-1 index.
 //   12..20 -- 9 bits of level-0 index.
 //    0..11 -- 12 bits of byte offset within the page.
-pte_t *
-walk(pagetable_t pagetable, uint64 va, int alloc)
+struct walkresult 
+walklevel(pagetable_t pagetable, uint64 va, int alloc, int level_target)
 {
   if (va >= MAXVA)
     panic("walk");
 
-  for (int level = 2; level > 0; level--) {
+  for (int level = 2; level > level_target; level--) {
     pte_t *pte = &pagetable[PX(level, va)];
     if (*pte & PTE_V) {
+      if (*pte & (PTE_R | PTE_W | PTE_X))
+        return (struct walkresult){.level = level, .pte = pte};
       pagetable = (pagetable_t)PTE2PA(*pte);
     } else {
       if (!alloc || (pagetable = (pde_t *)kalloc()) == 0)
-        return 0;
+        return (struct walkresult){.pte = 0, .level = 0};
       memset(pagetable, 0, PGSIZE);
       *pte = PA2PTE(pagetable) | PTE_V;
     }
   }
-  return &pagetable[PX(0, va)];
+  return (struct walkresult){.pte=&pagetable[PX(level_target, va)], .level=level_target};
+}
+
+
+pte_t *
+walk(pagetable_t pagetable, uint64 va, int alloc)
+{
+  return walklevel(pagetable, va, alloc, 0).pte;
 }
 
 // Look up a virtual address, return the physical address,
@@ -127,14 +155,21 @@ walkaddr(pagetable_t pagetable, uint64 va)
   if (va >= MAXVA)
     return 0;
 
-  pte = walk(pagetable, va, 0);
+  struct walkresult result = walklevel(pagetable, va, 0, 0);
+  pte = result.pte;
   if (pte == 0)
     return 0;
   if ((*pte & PTE_V) == 0)
     return 0;
   if ((*pte & PTE_U) == 0)
     return 0;
+  
   pa = PTE2PA(*pte);
+
+  if (walklevel(pagetable, va, 0, 0).level == 1) {
+    pa += PGROUNDDOWN(va) % PGSIZEHUGE;
+  }
+  
   return pa;
 }
 
@@ -163,8 +198,10 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   for (;;) {
     if ((pte = walk(pagetable, a, 1)) == 0)
       return -1;
-    if (*pte & PTE_V)
+    if (*pte & PTE_V) {
+      printk("REMAP: va=%p pte=%p\n", (void *)a, (void *)*pte);
       panic("mappages: remap");
+    }
     *pte = PA2PTE(pa) | perm | PTE_V;
     if (a == last)
       break;
@@ -173,6 +210,44 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   }
   return 0;
 }
+
+int
+mapphugepages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
+{
+  uint64 a, last;
+  pte_t *pte;
+
+  if ((pa % PGSIZEHUGE) != 0)
+    panic("maphugepages: pa not aligned");
+
+  if ((va % PGSIZEHUGE) != 0)
+    panic("hugemappages: va not aligned");
+
+  if ((size % PGSIZEHUGE) != 0)
+    panic("hugemappages: size not aligned");
+
+  if (size == 0)
+    panic("hugemappages: size");
+
+  a = va;
+  last = va + size - PGSIZEHUGE;
+  for (;;) {
+    if ((pte = walklevel(pagetable, a, 1, 1).pte) == 0)
+      return -1;
+    if (*pte & PTE_V) {
+      printk("REMAP: va=%p pte=%p\n",(void *)a, (void *)*pte);
+      panic("hugemappages: remap");
+    }
+    *pte = PA2PTE(pa) | perm | PTE_V;
+    printk("HUGE MAP: va=%p pa=%p pte=%p\n", (void *)a, (void *)pa, (void *)*pte);
+    if (a == last)
+      break;
+    a += PGSIZEHUGE;
+    pa += PGSIZEHUGE;
+  }
+  return 0;
+}
+
 
 // create an empty user page table.
 // returns 0 if out of memory.
@@ -196,21 +271,65 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
   uint64 a;
   pte_t *pte;
 
-  if ((va % PGSIZE) != 0)
+  int size = PGSIZE;
+  uint64 endva = va + npages * PGSIZE;
+  
+  if ((va % size) != 0)
     panic("uvmunmap: not aligned");
 
-  for (a = va; a < va + npages * PGSIZE; a += PGSIZE) {
-    if ((pte = walk(pagetable, a, 0)) == 0) // leaf page table entry allocated?
+  for (a = va; a < endva; a += size) {
+    struct walkresult res = walklevel(pagetable, a, 0, 0);
+    pte = res.pte;
+    size = PGSIZE;
+  
+    if (pte == 0 || (*pte & PTE_V) == 0)
       continue;
-    if ((*pte & PTE_V) == 0) // has physical page been allocated?
-      continue;
+  
+    size = res.level == 1 ? PGSIZEHUGE : PGSIZE;
+    if (size == PGSIZEHUGE) {
+      if (a % PGSIZEHUGE != 0 || endva - a < PGSIZEHUGE)
+        panic("uvmunmap: partial huge page");
+    }
     if (do_free) {
       uint64 pa = PTE2PA(*pte);
-      kfree((void *)pa);
+      size == PGSIZE ? kfree((void *)pa) : hugefree((void *)pa);
     }
     *pte = 0;
   }
 }
+
+
+
+
+
+int 
+uvmunmap_safe(pagetable_t pagetable, uint64 va, uint64 npages, int do_free) {
+  uint64 a;
+  int size = PGSIZE;
+  uint64 endva = va + npages * PGSIZE;
+  
+  for (a = va; a < endva; a += size) {
+    struct walkresult res = walklevel(pagetable, a, 0, 0);
+    size = res.level == 1 ? PGSIZEHUGE : PGSIZE;
+  
+    if (size == PGSIZEHUGE) {
+      if (a % PGSIZEHUGE != 0 || endva - a < PGSIZEHUGE) {
+        int success  = split_hugepage(pagetable, a);
+        if (success != 0) {
+          return -1;
+        }
+  
+        size = PGSIZE;
+      }
+    }
+  }
+  
+  uvmunmap(pagetable, va, npages, do_free);
+  return 0;
+}
+
+
+
 
 // Allocate PTEs and physical memory to grow a process from oldsz to
 // newsz, which need not be page aligned.  Returns new size or 0 on error.
@@ -219,21 +338,41 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 {
   char *mem;
   uint64 a;
+  uint64 size = PGSIZE;
 
   if (newsz < oldsz)
     return oldsz;
 
   oldsz = PGROUNDUP(oldsz);
-  for (a = oldsz; a < newsz; a += PGSIZE) {
-    mem = kalloc();
+  for (a = oldsz; a < newsz; a += size) {
+  
+    uint64 diff = newsz - a;
+    size = (diff >= PGSIZEHUGE && a % PGSIZEHUGE == 0) ? PGSIZEHUGE : PGSIZE;
+
+    struct walkresult res = walklevel(pagetable, a, 0, 1);
+    if (size == PGSIZEHUGE && (res.pte == 0 || (*res.pte & PTE_V) == 0)) {
+      mem = hugealloc();
+      if (mem == 0) {
+        mem = kalloc();
+        size = PGSIZE;
+      }
+    } else {
+      mem = kalloc();
+      size = PGSIZE;
+    }
+
+    
     if (mem == 0) {
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
-    memset(mem, 0, PGSIZE);
-    if (mappages(pagetable, a, PGSIZE, (uint64)mem, PTE_R | PTE_U | xperm) !=
-        0) {
-      kfree(mem);
+    memset(mem, 0, size);
+    int result = (size == PGSIZE) 
+        ? mappages(pagetable, a, size, (uint64)mem, PTE_R | PTE_U | xperm) 
+        : mapphugepages(pagetable, a, size, (uint64)mem, PTE_R | PTE_U | xperm);
+    
+    if (result != 0) {
+      size == PGSIZE ? kfree(mem) : hugefree(mem);
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
@@ -253,7 +392,10 @@ uvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
 
   if (PGROUNDUP(newsz) < PGROUNDUP(oldsz)) {
     int npages = (PGROUNDUP(oldsz) - PGROUNDUP(newsz)) / PGSIZE;
-    uvmunmap(pagetable, PGROUNDUP(newsz), npages, 1);
+    int success = uvmunmap_safe(pagetable, PGROUNDUP(newsz), npages, 1);
+    if (success != 0) {
+      return -1;
+    }
   }
 
   return newsz;
@@ -302,19 +444,40 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   uint64 pa, i;
   uint flags;
   char *mem;
-
-  for (i = 0; i < sz; i += PGSIZE) {
-    if ((pte = walk(old, i, 0)) == 0)
-      continue; // page table entry hasn't been allocated
-    if ((*pte & PTE_V) == 0)
-      continue; // physical page hasn't been allocated
+  uint64 size = PGSIZE;
+  
+  for (i = 0; i < sz; i += size) {
+    struct walkresult res = walklevel(old, i, 0, 0);
+    pte = res.pte;
+    size = PGSIZE;
+    
+    if (pte == 0 || (*pte & PTE_V) == 0)
+        continue;
+    
+    size = res.level == 1 ? PGSIZEHUGE : PGSIZE;
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if ((mem = kalloc()) == 0)
+
+    if (size == PGSIZEHUGE) {
+      mem = hugealloc();
+      if (mem == 0) {
+        int res = copy_huge_to_small(new,  i, pa, flags);
+        if (res != 0) {
+          goto err;
+        }
+        continue;
+      }
+    } else {
+      mem = kalloc();
+    }
+    
+    if (mem == 0) {
       goto err;
-    memmove(mem, (char *)pa, PGSIZE);
-    if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
-      kfree(mem);
+    }
+    memmove(mem, (char *)pa, size);
+    int result = size == PGSIZE ? mappages(new, i, size, (uint64)mem, flags) : mapphugepages(new, i, size, (uint64)mem, flags);
+    if (result != 0) {
+      size == PGSIZE ? kfree(mem) : hugefree(mem);
       goto err;
     }
   }
@@ -324,6 +487,74 @@ err:
   uvmunmap(new, 0, i / PGSIZE, 1);
   return -1;
 }
+
+
+
+
+
+
+static int
+copy_huge_to_small(pagetable_t new, uint64 va, uint64 pa, uint flags) {
+  
+  for (int i=0; i < 512; i++) {
+    void * mem = kalloc();
+    if (mem == 0) {
+      uvmunmap(new, va, i, 1);
+      return -1;
+    }   
+    uint64 curr_va = va + i * PGSIZE; 
+    int res = mappages(new, curr_va, PGSIZE, (uint64)mem, flags);
+    if (res != 0) {
+      kfree(mem);
+      uvmunmap(new, va, i, 1);
+      return -1;
+    }
+
+    uint64 curr_pa = pa + i * PGSIZE;
+    memmove(mem, (void *)curr_pa, PGSIZE);
+  }
+  return 0;
+}
+
+
+
+int 
+split_hugepage(pagetable_t pagetable, uint64 va) {
+  pagetable_t L0 = (pagetable_t)kalloc();
+  if (L0 == 0) {
+    return -1;
+  }
+  memset(L0, 0, PGSIZE);
+
+  struct walkresult res = walklevel(pagetable, va, 0, 1);
+  uint flags = PTE_FLAGS(*res.pte);
+  uint64 huge_pa = PTE2PA(*res.pte);
+
+  for (int i=0; i < 512; i++) {
+    void * pa = kalloc();
+    if (pa == 0) {
+      for (int j=0; j < i;j++) {
+        pte_t pte_curr = L0[j];
+        kfree((void *)PTE2PA(pte_curr));
+      }
+      kfree(L0);
+      return -1;
+    }    
+    L0[i] = PA2PTE(pa) | flags;
+
+    uint64 curr_pa = huge_pa + i * PGSIZE;
+    memmove(pa, (void *)curr_pa, PGSIZE);
+  }
+
+  *res.pte = PA2PTE(L0) | PTE_V;
+  sfence_vma();
+  printk("HUGE DEMOTION: va=%p\n", (void *)va);
+  hugefree((void *)huge_pa);
+  return 0;
+}
+
+
+
 
 // mark a PTE invalid for user access.
 // used by exec for the user stack guard page.
@@ -459,20 +690,43 @@ uint64
 vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
 {
   uint64 mem;
+  uint64 size = PGSIZE;
+  struct proc *p = myproc();
 
-  if (va >= psz)
+  if (pagetable != p->pagetable ||va < p->heap_start || va >= p->sz)
     return 0;
   va = PGROUNDDOWN(va);
+  uint64 huge_va = PGROUNDDOWNHUGE(va);
   if (ismapped(pagetable, va)) {
     return 0;
   }
-  mem = (uint64)kalloc();
+
+  struct walkresult res = walklevel(pagetable, huge_va, 0, 1);
+  if (huge_va >= p->heap_start && huge_va + PGSIZEHUGE <= p->sz && (res.pte == 0 || (*res.pte & PTE_V) == 0)) {
+    mem = (uint64)hugealloc();
+    size = PGSIZEHUGE;
+    if (mem == 0) {
+      mem = (uint64)kalloc();
+      size = PGSIZE;
+    }
+  } else {
+    mem = (uint64)kalloc();
+  }
+
+  
+  
   if (mem == 0)
     return 0;
-  memset((void *)mem, 0, PGSIZE);
-  if (mappages(pagetable, va, PGSIZE, mem, PTE_W | PTE_U | PTE_R) != 0) {
-    kfree((void *)mem);
+  memset((void *)mem, 0, size);
+  int perm = PTE_W | PTE_U | PTE_R;
+  int result = size == PGSIZE ? mappages(pagetable, va, size, mem, perm) : mapphugepages(pagetable, huge_va, size, mem, perm);
+  if (result != 0) {
+    size == PGSIZE ? kfree((void *)mem) : hugefree((void *)mem);
     return 0;
+  }
+
+  if  (size == PGSIZEHUGE) {
+    return mem + (va - huge_va);
   }
   return mem;
 }

@@ -1,5 +1,5 @@
 #ifndef __ASSEMBLER__
-
+#include "types.h"
 // which hart (core) is this?
 static inline uint64
 r_mhartid()
@@ -389,8 +389,23 @@ typedef uint64 *pagetable_t; // 512 PTEs
 #define PGSIZE  4096 // bytes per page
 #define PGSHIFT 12   // bits of offset within a page
 
+#define PGSHIFTHUGE 21
+#define PGSIZEHUGE (1L << PGSHIFTHUGE) 
+
 #define PGROUNDUP(sz)  (((sz) + PGSIZE - 1) & ~(PGSIZE - 1))
 #define PGROUNDDOWN(a) (((a)) & ~(PGSIZE - 1))
+
+#define PGROUNDUPHUGE(sz)  (((sz) + PGSIZEHUGE - 1) & ~(PGSIZEHUGE - 1))
+#define PGROUNDDOWNHUGE(a) (((a)) & ~(PGSIZEHUGE - 1))
+
+
+#define HUGESTART (PHYSTOP - 16 * PGSIZEHUGE)
+
+
+#define ASLR_STACK_PAGES 256
+#define ASLR_HEAP_PAGES  256
+
+
 
 #define PTE_V (1L << 0) // valid
 #define PTE_R (1L << 1)

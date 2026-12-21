@@ -1,4 +1,5 @@
-// clang-format off
+#pragma once
+#include "types.h"
 struct buf;
 struct context;
 struct file;
@@ -10,6 +11,7 @@ struct sleeplock;
 struct stat;
 struct superblock;
 struct list;
+struct vm_allocator;
 
 // bio.c
 void            binit(void);
@@ -61,6 +63,9 @@ void            ireclaim(int);
 void*           kalloc(void);
 void            kfree(void *);
 void            kinit(void);
+void*           hugealloc(void);
+void            hugefree(void *);
+void            hugeinit(void *, void *);
 
 // log.c
 void            initlog(int, struct superblock*);
@@ -170,6 +175,8 @@ int             copyout(pagetable_t, uint64, uint64, char *, uint64);
 int             copyin(pagetable_t, uint64, char *, uint64, uint64);
 int             copyinstr(pagetable_t, uint64, char *, uint64, uint64);
 int             ismapped(pagetable_t, uint64);
+int             walkhuge(pagetable_t, uint64);
+int             split_hugepage(pagetable_t pagetable, uint64 va);
 uint64          vmfault(pagetable_t, uint64, uint64, int);
 
 // plic.c
@@ -198,3 +205,33 @@ int            lst_empty(struct list*);
 void           bd_init(void*,void*);
 void           bd_free(void*);
 void           *bd_malloc(uint64);
+
+
+// valloc.c
+void    valloc_init(struct vm_allocator*, uint64, uint64);
+int     valloc_reserve(struct vm_allocator*, uint64, uint64);
+int     valloc_random(struct vm_allocator*, uint64, uint64, uint64*);
+
+// random.c
+void    randominit(void);
+uint64  random_next(void);
+uint64  random_range(uint64, uint64);
+
+
+// e1000.c
+void e1000_init(uint32 *);
+int  e1000_transmit(char *, int);
+void e1000_intr(void);
+
+// pci.c
+void pci_init(void);
+
+// net.c
+void netinit(void);
+void net_rx(char *, int);
+void sctp_rx(uint32, uint32, char *, int);
+int ip_send(uint32, const void *, int);
+
+void sctpinit();
+int sctp_connect(uint32, uint16, uint16);
+int sctp_send_data(uint32, uint16, uint16, const void *, int);

@@ -124,6 +124,14 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->sz = 0;
+  p->vm_end = 0;
+  p->heap_start = 0;
+  p->heap_limit = 0;
+  p->stack_bottom = 0;
+  p->stack_top = 0;
+  p->image_end = 0;
+  memset(&p->valloc, 0, sizeof(p->valloc));
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -159,15 +167,22 @@ freeproc(struct proc *p)
     kfree((void *)p->trapframe);
   p->trapframe = 0;
   if (p->pagetable)
-    proc_freepagetable(p->pagetable, p->sz);
+    proc_freepagetable(p->pagetable, p->vm_end);
   p->pagetable = 0;
   p->sz = 0;
+  p->vm_end = 0;
+  p->heap_start = 0;
+  p->heap_limit = 0;
+  p->stack_bottom = 0;
+  p->stack_top = 0;
+  memset(&p->valloc, 0, sizeof(p->valloc));
   p->pid = 0;
   p->name[0] = 0;
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
   p->state = UNUSED;
+  p->image_end = 0;
 }
 
 // Create a user page table for a given process, with no user memory,
@@ -240,16 +255,23 @@ growproc(int n)
 
   sz = p->sz;
   if (n > 0) {
-    if (sz + n > TRAPFRAME) {
+    if ((uint64)n > p->heap_limit - sz) {
       return -1;
     }
     if ((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
       return -1;
     }
   } else if (n < 0) {
-    sz = uvmdealloc(p->pagetable, sz, sz + n);
+      if ((uint64)(-(long)n) > sz - p->heap_start) {
+          return -1;
+      }
+      sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
   p->sz = sz;
+  p->vm_end = sz > p->stack_top ? sz : p->stack_top;
+  if (p->image_end > p->vm_end) {
+    p->vm_end = p->image_end;
+  }
   return 0;
 }
 
@@ -268,12 +290,19 @@ kfork(void)
   }
 
   // Copy user memory from parent to child.
-  if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
+  if (uvmcopy(p->pagetable, np->pagetable, p->vm_end) < 0) {
     freeproc(np);
     release(&np->lock);
     return -1;
   }
   np->sz = p->sz;
+  np->vm_end = p->vm_end;
+  np->heap_start = p->heap_start;
+  np->heap_limit = p->heap_limit;
+  np->stack_bottom = p->stack_bottom;
+  np->stack_top = p->stack_top;
+  np->valloc = p->valloc;
+  np->image_end = p->image_end;
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);

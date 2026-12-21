@@ -2075,7 +2075,7 @@ sbrkmuch(char *s)
 
   // can one grow address space to something big?
   a = sbrk(0);
-  amt = BIG - (uint64)a;
+  amt = BIG;
   p = sbrk(amt);
   if (p != a) {
     printf("%s: sbrk test failed to grow big address space; enough phys mem?\n",
@@ -2083,7 +2083,7 @@ sbrkmuch(char *s)
     exit(1);
   }
 
-  lastaddr = (char *)(BIG - 1);
+  lastaddr = a + amt - 1;
   *lastaddr = 99;
 
   // can one de-allocate?
